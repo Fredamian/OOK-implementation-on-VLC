@@ -1,0 +1,237 @@
+classdef Mdo3012Analyzer < AbstractLogicAnalyzer
+    properties (Access = private)
+        visaObj
+        icDeviceObj
+        icWaveFormObj
+        connectionType
+        resourceName
+        inputBufferSize
+        outputBufferSize
+        offset
+        signalAmplitude
+        timeHorizontalScale
+        vendorName
+        % https://naic.nrao.edu/arecibo/phil/hardware/oscilloscopes/MDO4000-B-MSO-DPO4000B-and-MDO3000-Oscilloscope-Programmer-Manual-Rev-A.pdf
+    end
+    
+    methods (Access = private)
+    end
+    
+    methods
+        function obj = Mdo3012Analyzer(varargin)
+            if(nargin == 1)
+                obj.resourceName = varargin{1};
+            else
+                obj.resourceName = "mdo3012u";
+            end
+            obj.offset = 0;
+            obj.vendorName = "ni";
+            obj.signalAmplitude = 0.5;
+            %[1 2.5 5 10 25 50 100 250]MHz
+            %[1m 400u 200u  100u 40u 20u 10u 4u]s
+            obj.timeHorizontalScale = 10000/10/10e6; % a/b/c 10k (a) points em 10 (b) divisões visando tx de amostragem de 10MHz (c) 
+        end
+        
+        function initiateDefaultConnection(obj)
+            
+            obj.visaObj = visa(obj.vendorName, obj.resourceName);
+
+            % Define the buffers size
+            set(obj.visaObj, 'InputBufferSize',  1048576);
+            set(obj.visaObj, 'OutputBufferSize', 1048576);
+            
+            % receiver definitions
+            obj.icDeviceObj = icdevice('DPO4034.mdd', obj.visaObj);
+            obj.icWaveFormObj = get(obj.icDeviceObj, 'Waveform');
+            if(isempty(obj.icWaveFormObj))
+                ME = MException('Mdo3012:initiateConnection', ...
+                    "icWaveFormObj is empty. The icDeviceObj does not have the Waveform propety");
+                throw(ME);
+            end
+            
+            % start connection
+            obj.connect();
+
+            % Clean and turn the AFG on
+            obj.flush()
+            obj.setMdoAfgOutputState(MdoStateEnum.ON);
+
+            % set the AFG inpedance
+            obj.setMdoAfgImpedance(MdoAfgImpedanceEnum.HIGHZ);
+            
+            % Set the AFG to arbitrary signals
+            obj.setMdoAfgFunction(MdoAfgFunctionEnum.ARBITRARY);
+
+            % set a voltage offset
+            obj.setMdoAfgOffset(obj.offset)
+
+            % Defines the signal amplitude range
+            obj.setAfgAmplitude(obj.signalAmplitude);
+
+            % Configure the channels
+            obj.setMdoTermination(1, MdoTerminationEnum.MEG);
+            obj.setMdoTermination(2, MdoTerminationEnum.MEG);
+            obj.setMdoCoupling(1, MdoCouplingEnum.AC);
+            obj.setMdoCoupling(2, MdoCouplingEnum.AC);
+
+            % Defines the horizontal scale
+            obj.setMdoHorizontalScale(obj.timeHorizontalScale);
+        end
+
+        function writeSamples(obj, signal)
+            ti = tic;
+            normSignal = SignalUtils.normalizeSignal(signal);
+            BasicLogger.log(LogLevelEnum.ELAPSED_TIME, sprintf("Samples mdo writing signal normalization elapsed time %fs", toc(ti)));
+            samples = normSignal.getSamples();
+            t = signal.getTimes();
+            
+            % setting mdo period
+            ti = tic;
+            tempo = strcat('AFG:PERIOD', {' '}, num2str(t(end)+(t(2)-t(1))));
+            obj.write(tempo{1});
+            BasicLogger.log(LogLevelEnum.ELAPSED_TIME, sprintf("Period mdo writing elapsed time %fs", toc(ti)));
+                        
+            ti = tic;
+            strCells = arrayfun(@(x) sprintf('%.4f', x), samples, 'UniformOutput', false);
+            ascSig = strjoin(strCells, ',');
+            formattedString = strcat("AFG:ARBitrary:EMEM:POINTS ", ascSig);
+            BasicLogger.log(LogLevelEnum.ELAPSED_TIME, sprintf("Samples mdo writing string convertion elapsed time %fs", toc(ti)));
+            
+            %{
+            ti = tic;
+            %bytesIeee488 = typecast(single(samples), 'uint32');
+            bytesIeee488 = doubleToIEEE488_2_Block(samples);
+            formattedString = ['AFG:ARBitrary:EMEM:POINTS ', bytesIeee488];
+            BasicLogger.log(LogLevelEnum.ELAPSED_TIME, sprintf("Samples mdo ieee bytes convertion elapsed time %fs", toc(ti)));
+            %}
+            %obj.flush();
+            ti = tic;
+            obj.write(formattedString);
+            BasicLogger.log(LogLevelEnum.ELAPSED_TIME, sprintf("Samples mdo writing transmission elapsed time %fs", toc(ti)));
+        end
+
+        function signal = readSamples(obj, channelNumber)
+            channelName = "channel" + num2str(channelNumber);
+            obj.flush();
+            [x, t] = invoke(obj.icWaveFormObj, 'readwaveform', channelName);
+            t = t - min(t);
+            fs = 1/(t(2) - t(1));
+            fs = str2double(sprintf('%.0f', fs));
+            signal = Signal(x, t, fs);
+        end
+        
+        function status = isConnected(obj)
+            if obj.visaObj.Status == "open" 
+                status = true;
+            else
+                status = false;
+            end
+        end
+
+        function connect(obj)
+            if ~obj.isConnected()
+                fopen(obj.visaObj);
+            end
+        end
+
+        function disconnect(obj)
+            fclose(obj.visaObj);
+        end
+        
+        % This command specifies the time base horizontal scale.
+        % 'timeHorizontalScale' is a floating point number that specifies the range from 400 ps to 1000 s,
+        % depending on the record length.
+        % 'timeHorizontalScale' represents the time for each squared.
+        % Example: 'timeHorizontalScale' = 2E-6 sets the main scale to 2µs per division.
+        function setMdoHorizontalScale(obj, timeHorizontalScale)
+            obj.timeHorizontalScale = timeHorizontalScale;
+            obj.write("HORizontal:SCAle " + obj.timeHorizontalScale);
+        end
+
+        function setMdoTermination(obj, channelNumber, termination)
+            if(~isa(termination, 'MdoTerminationEnum'))
+                me = MException('Mdo3012:setMdoTermination', ...
+                    "Termination input should be a type of MdoTerminationEnum");
+                throw(me);
+            end
+            command = sprintf("CH%d:TERmination %s", channelNumber, termination);
+            obj.write(command);
+        end
+
+        % This command specifies the input attenuator coupling setting for channel <x>
+        function setMdoCoupling(obj, channelNumber, coupling)
+            arguments
+                obj 
+                channelNumber (1,1) {mustBeInteger}
+                coupling MdoCouplingEnum {mustBeMdoCouplingEnum}
+            end
+
+            command = sprintf("CH%d:COUPling %s", channelNumber, coupling);
+            obj.write(command);
+        end
+
+        % This command specifies channel input termination
+        function setMdoAfgOutputState(obj, state)
+            arguments
+                obj 
+                state MdoStateEnum {mustBeMdoStateEnum}
+            end
+            command = sprintf("AFG:OUTPut:STATE %s", state);
+            obj.write(command);
+        end
+
+        function setMdoAfgFunction(obj, func)
+            arguments
+                obj 
+                func MdoAfgFunctionEnum {mustBeMdoAfgFunctionEnum}
+            end
+            command = sprintf("AFG:FUNC %s", func);
+            obj.write(command);
+        end
+
+        function setMdoAfgOffset(obj, offset)
+            arguments
+                obj 
+                offset (1,1) {mustBeNumeric}
+            end
+            command = sprintf("AFG:OFFSet %f", offset);
+            obj.write(command);
+        end
+
+        function setMdoAfgImpedance(obj, impedance)
+            arguments
+                obj 
+                impedance MdoAfgImpedanceEnum {mustBeMdoAfgImpedanceEnum}
+            end
+            command = sprintf("AFG:OUTPut:LOAd:IMPEDance %s", impedance);
+            obj.write(command);
+        end
+
+        % Sets (or queries) the AFG amplitude in volts, peak to peak
+        function setAfgAmplitude(obj, amplitude)
+            arguments
+                obj 
+                amplitude (1,1) {mustBeNumeric}
+            end
+            obj.signalAmplitude = amplitude;
+            command = sprintf("AFG:AMPLitude %f", amplitude);
+            obj.write(command);
+        end
+
+        % Clears the following:
+        % Event Queue
+        % Standard Event Status Register
+        % Status Byte Register (except the MAV bit)
+        function flush(obj)
+            obj.write("*CLS");
+        end
+
+        function timeHorizontalScale = getHorizontalScale(obj)
+            timeHorizontalScale = obj.timeHorizontalScale;
+        end
+
+        function write(obj, command)
+            fwrite(obj.visaObj, command);
+        end
+    end
+end
