@@ -632,3 +632,189 @@ save(fullfile(pastaSaida, 'dados_completos_EOP_todos_Ibias.mat'), '-struct', 'da
 
 fprintf('Os gráficos (.fig e .png) e o .mat atualizado foram salvos em: %s\n', pastaSaida);
 
+
+
+
+
+
+
+
+
+
+clc; clear; close all;
+addpath(genpath("../../main/model"));
+
+pastaOrigem = 'resultado_EOP_OMI/novos/resultados_aquario_c_agua_0p4m_teste7';
+pastaSaida  = 'teste';
+
+if ~exist(pastaSaida, 'dir')
+    mkdir(pastaSaida);
+end
+
+% Nova matriz de OMI (linhas: 400, 300, 250, 200, 100 mA | colunas: 0.5 a 3.0 V)
+OMI_matriz_nova = [
+    0.1099, 0.2194, 0.3297, 0.4396, 0.5485, 0.6594;  % 400 mA
+    0.1116, 0.2231, 0.3347, 0.4462, 0.5578, 0.6693;  % 300 mA
+    0.1137, 0.2273, 0.3410, 0.4547, 0.5684, 0.6820;  % 250 mA
+    0.1166, 0.2332, 0.3498, 0.4664, 0.5831, 0.6997;  % 200 mA
+    0.1212, 0.2424, 0.3636, 0.4848, 0.6000, 0.7272;  % 100 mA
+];
+
+% Carrega as métricas e sinais já sincronizados do .mat
+dados = load(fullfile(pastaOrigem, 'dados_completos_EOP_todos_Ibias.mat'));
+
+% Filtra apenas I_bias = 100 mA
+Ibias_alvo = 100;
+idxBias = find(dados.Ibias_lista == Ibias_alvo, 1);
+
+if isempty(idxBias)
+    error('I_bias = %d mA não encontrado em dados.Ibias_lista.', Ibias_alvo);
+end
+
+% Configura o objeto Signal para extrair os segmentos do olho
+params = ManchesterOokParameters();
+params.setBitRate(1000e3);
+
+encoder     = ManchesterOokEncoder(params);
+synchSignal = encoder.generateBaseBandSignal([0 1]);
+
+samplesPerSymbol     = round(params.resampleFactor / 2);
+numSymbolsPerSegment = 2;
+
+numV = length(dados.v_AFG);
+
+% Cria figura em formato vertical mais estreito com fundo branco
+hFig = figure('Color', 'w', ...
+              'Name', sprintf('Eye Diagrams Vertical - %d mA', Ibias_alvo), ...
+              'Units', 'pixels', ...
+              'Position', [100, 50, 420, 180 * numV]);
+
+tl = tiledlayout(hFig, numV, 1, 'TileSpacing', 'compact', 'Padding', 'compact');
+
+for k = 1:numV
+    rxSamples = dados.rxSamples_todos{idxBias, k};
+    omi_atual = OMI_matriz_nova(idxBias, k);
+
+    ax = nexttile(tl);
+    set(ax, 'Color', 'w', ...
+            'XColor', 'k', ...
+            'YColor', 'k', ...
+            'Box', 'on');
+    hold(ax, 'on');
+
+    if isempty(rxSamples)
+        title(ax, sprintf('I_{bias} = %d mA | OMI = %.4f (Sem amostras)', Ibias_alvo, omi_atual), ...
+              'Color', 'k');
+        grid(ax, 'on');
+        ax.GridColor = [0 0 0];
+        ax.GridAlpha = 0.2;
+        pbaspect(ax, [1.6 1 1]);
+        hold(ax, 'off');
+        continue;
+    end
+
+    % Reconstrói o olho
+    synchSignal.setSamples(rxSamples);
+    eyeSegments   = EyeDiagramUtils.getSegments(synchSignal, samplesPerSymbol, numSymbolsPerSegment);
+    segmentLength = size(eyeSegments, 2);
+    t = linspace(0, numSymbolsPerSegment, segmentLength);
+
+    % Plota densidade (sem colorbar) e traços
+    plotEyeDensity(ax, t, eyeSegments, 400, 300, 64);
+    plot(ax, t, eyeSegments', 'Color', [0.93 0.69 0.13 0.12], 'LineWidth', 0.5);
+
+    % Apenas a barra/eixo de amplitude (rótulo Y) em preto
+    ylabel(ax, 'Amplitude', 'Color', 'k');
+
+    % Mantém o eixo X (Time) apenas no último gráfico de baixo em preto
+    if k == numV
+        xlabel(ax, 'Time (Symbols)', 'Color', 'k');
+    else
+        xticklabels(ax, []);
+    end
+
+    % Título exibindo apenas o valor de OMI em preto
+    title(ax, sprintf('OMI = %.4f', omi_atual), 'Color', 'k');
+
+    % Grid ligado em preto (com leve transparência para não poluir o olho)
+    grid(ax, 'on');
+    ax.GridColor = [0 0 0];
+    ax.GridAlpha = 0.2;
+
+    % Proporção visual equilibrada para cada diagrama de olho
+    pbaspect(ax, [1.6 1 1]);
+
+    hold(ax, 'off');
+end
+
+% title(tl, sprintf('Eye Diagrams | I_{bias} = %d mA', Ibias_alvo), ...
+%       'Color', 'k', 'FontWeight', 'bold');
+
+drawnow;
+
+nomeBase = sprintf('eyediagram_vertical_%dmA_OMI', Ibias_alvo);
+savefig(hFig, fullfile(pastaSaida, [nomeBase, '.fig']));
+exportgraphics(hFig, fullfile(pastaSaida, [nomeBase, '.png']), ...
+               'Resolution', 300, 'BackgroundColor', 'w');
+
+fprintf('Concluído! Plot vertical salvo em: %s\n', fullfile(pastaSaida, [nomeBase, '.png']));
+
+
+% ==================== FUNÇÃO AUXILIAR ====================
+function plotEyeDensity(ax, t, segments, nBinsX, nBinsY, upFactor)
+    if nargin < 4 || isempty(nBinsX), nBinsX = 400; end
+    if nargin < 5 || isempty(nBinsY), nBinsY = 300; end
+
+    nSeg = size(segments, 1);
+    segmentLength = numel(t);
+
+    if nSeg == 0 || isempty(segments)
+        warning('A matriz de segmentos está vazia.');
+        return;
+    end
+
+    minUpFactor = ceil(5 * nBinsX / max(segmentLength - 1, 1));
+    if nargin < 6 || isempty(upFactor) || upFactor < minUpFactor
+        upFactor = max(minUpFactor, 64);
+    end
+
+    tFine = linspace(t(1), t(end), (segmentLength - 1) * upFactor + 1);
+    yFine = interp1(t(:), segments.', tFine(:), 'linear');
+
+    yMax = 1.05 * max(abs(yFine(:)));
+    if yMax == 0 || isnan(yMax), yMax = 1.0; end
+
+    xIdxVec = round((tFine(:) - t(1)) / (t(end) - t(1)) * (nBinsX - 1)) + 1;
+    xIdx = repmat(xIdxVec, 1, nSeg);
+    yIdx = round((yFine + yMax) / (2 * yMax) * (nBinsY - 1)) + 1;
+
+    xIdx = min(max(xIdx, 1), nBinsX);
+    yIdx = min(max(yIdx, 1), nBinsY);
+
+    validMask = ~isnan(xIdx(:)) & ~isnan(yIdx(:));
+    H = accumarray([yIdx(validMask) xIdx(validMask)], 1, [nBinsY nBinsX]);
+
+    sigma = 1.0;
+    [gx, gy] = meshgrid(-2:2, -2:2);
+    g = exp(-(gx.^2 + gy.^2) / (2 * sigma^2));
+    g = g / sum(g(:));
+    H = conv2(H, g, 'same');
+
+    Hn = log10(1 + H);
+    maxHn = max(Hn(:));
+    if maxHn > 0
+        Hn = Hn / maxHn;
+    end
+
+    xC = linspace(t(1), t(end), nBinsX);
+    yC = linspace(-yMax, yMax, nBinsY);
+
+    hImg = imagesc(ax, xC, yC, Hn);
+    set(hImg, 'AlphaData', Hn > 0.01);
+    axis(ax, 'xy');
+
+    colormap(ax, jet(256));
+
+    xlim(ax, [t(1) t(end)]);
+    ylim(ax, [-yMax yMax]);
+end
